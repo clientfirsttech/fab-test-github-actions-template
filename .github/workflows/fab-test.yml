@@ -1,0 +1,146 @@
+# Static analysis -> publish and refresh -> DAX tests, with fab-test telemetry from each analyzer.
+# Covers every semantic model and report under sample/; a new one needs no change here.
+# Runs when a semantic model or report under sample/ changes on main, or on demand.
+# Publishes to FABRIC_WORKSPACE_ID and runs the PROD and ANY tests.
+name: fab-test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # Any model or report folder, directly in sample/ or in a subfolder. Paths are case-sensitive.
+      - sample/*.SemanticModel/**
+      - sample/**/*.SemanticModel/**
+      - sample/*.Report/**
+      - sample/**/*.Report/**
+  workflow_dispatch:
+
+# One run at a time, held from static analysis through the DAX tests, because every run publishes to the
+# same workspace. Keep this at workflow level: on a job, another run could publish before this run's tests.
+concurrency:
+  group: fab-test
+  # Waiting runs stay queued. The default, single, cancels all but the newest, so their commits are never tested.
+  queue: max
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# fab-test reads the repository, branch, commit, run and actor for each telemetry record from GitHub's
+# own GITHUB_* variables, so nothing is mapped here.
+env:
+  # Workspace and telemetry destinations; see README. An unset variable is blank, which turns its destination off.
+  FABRIC_WORKSPACE_ID: ${{ vars.FABRIC_WORKSPACE_ID }}
+  EVENTHOUSE_URI: ${{ vars.EVENTHOUSE_URI }}
+  EVENTHOUSE_DATABASE: ${{ vars.EVENTHOUSE_DATABASE }}
+  LAKEHOUSE_WORKSPACE: ${{ vars.LAKEHOUSE_WORKSPACE }}
+  LAKEHOUSE_NAME: ${{ vars.LAKEHOUSE_NAME }}
+  # Which <name>.<environment>.Tests functions to run. ANY tests always run too.
+  TEST_ENVIRONMENT: PROD
+
+jobs:
+  analyze:
+    name: Static analysis
+    # Skips the whole run until setup is done, so a new copy of this template does not start with a failure.
+    if: vars.FABRIC_WORKSPACE_ID != ''
+    # BPA and PBIR Inspector ship Windows binaries.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install fab-test
+        run: pip install -r requirements.txt
+
+      - name: Semantic models (BPA)
+        run: fab-test bpa
+        env:
+          # Secrets reach a step only when mapped here.
+          FABRIC_TENANT_ID: ${{ secrets.FABRIC_TENANT_ID }}
+          FABRIC_SERVICE_PRINCIPAL_ID: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_ID }}
+          FABRIC_SERVICE_PRINCIPAL_SECRET: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_SECRET }}
+
+      - name: List BPA tests
+        if: ${{ !cancelled() }}
+        run: python scripts/show_results.py bpa
+
+      - name: Reports (PBIR Inspector)
+        # Run even when BPA failed, so both results and their telemetry are recorded.
+        if: ${{ !cancelled() }}
+        run: fab-test pbir
+        env:
+          FABRIC_TENANT_ID: ${{ secrets.FABRIC_TENANT_ID }}
+          FABRIC_SERVICE_PRINCIPAL_ID: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_ID }}
+          FABRIC_SERVICE_PRINCIPAL_SECRET: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_SECRET }}
+
+      - name: List PBIR Inspector tests
+        if: ${{ !cancelled() }}
+        run: python scripts/show_results.py pbir
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-analysis
+          path: fab-test-results
+          # Lets a rerun of this job replace the artifact.
+          overwrite: true
+
+  deploy:
+    name: Publish and refresh
+    # Skipped when static analysis found an error.
+    needs: analyze
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install fabric-cicd
+        run: pip install -r deployment/requirements.txt
+
+      - name: Publish semantic models and reports, refresh models
+        run: python deployment/deploy.py
+        env:
+          FABRIC_TENANT_ID: ${{ secrets.FABRIC_TENANT_ID }}
+          FABRIC_SERVICE_PRINCIPAL_ID: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_ID }}
+          FABRIC_SERVICE_PRINCIPAL_SECRET: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_SECRET }}
+
+  pql-test:
+    name: DAX tests
+    needs: deploy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install fab-test
+        run: pip install -r requirements.txt
+
+      # Runs the TEST_ENVIRONMENT tests and the ANY tests; fails if any test fails or cannot run.
+      - name: Test published semantic models
+        run: ./deployment/test_models.ps1
+        env:
+          FABRIC_TENANT_ID: ${{ secrets.FABRIC_TENANT_ID }}
+          FABRIC_SERVICE_PRINCIPAL_ID: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_ID }}
+          FABRIC_SERVICE_PRINCIPAL_SECRET: ${{ secrets.FABRIC_SERVICE_PRINCIPAL_SECRET }}
+
+      - name: List DAX tests
+        if: ${{ !cancelled() }}
+        run: python scripts/show_results.py pql_test
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dax-tests
+          path: fab-test-results
+          overwrite: true
